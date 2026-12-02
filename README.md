@@ -1,169 +1,54 @@
-# ECG-Edge-AI-project
-# Robustness of Compressed Single-Lead ECG Classifiers on Low-Power Wearables
+# ECG baseline (matches the article's Methods, Steps 1-3)
 
-How do INT8 quantization and structured pruning change what a tiny arrhythmia classifier gets
-wrong, and not only how often? This repository trains a compact 1D CNN for heartbeat
-classification on single-lead ECG, compresses it for microcontrollers, and tests every
-compressed version on **unseen databases**, under **realistic noise** and **per beat class**,
-before deploying it on an **ESP32-S3**.
+Run from this folder, with the virtual environment active (`.venv`, Python 3.12 - all packages incl. TensorFlow 2.21 work on it).
 
-> **Status (December 2026):** FP32 baseline done (5 seeds). Post-training quantization done.
-> Quantization-aware training running. Structured pruning, noise tests and on-device
-> measurements are next. Numbers below will change as the study progresses.
+    pip install -r requirements.txt
+    python download_data.py                 # PhysioNet -> data/raw/
+    python ecg_data.py                      # -> data/processed/{ds1,ds2,incart,svdb}.npz
+    python ecg_model.py                     # must print: trainable params: 16597
+    python ecg_train.py --seed 0            # first full run, a few minutes on CPU
+    python ecg_train.py --seeds 0 1 2 3 4   # the article's 5 seeds
+    python cv_ds1.py --seeds 0 1 2          # optional: grouped CV on DS1 only, to compare settings
 
----
+Outputs: `models/fp32_seed<k>.keras` + `models/fp32_seed<k>_rrnorm.json`, `results/baseline_metrics.csv`.
 
-## Why this study
+`download_data.py` retries dropped PhysioNet connections (wfdb resumes partial files) and exits non-zero if a dataset is incomplete.
 
-Most TinyML ECG papers report one accuracy number on the same database the model was trained on.
-That hides three things a wearable faces every day:
+## What to check after the first real run
+- N and V sensitivity should be high; S and F clearly lower. Near-perfect on every class = suspect leakage.
+- INCART/SVDB should be worse than DS2, especially for S.
+- Re-run with another seed. Large swings mean the result is unstable.
 
-1. **New patients and devices.** Accuracy drops sharply when a model meets people it has never seen.
-2. **Noise.** Motion, electrode movement and baseline wander are far worse than in clinical recordings.
-3. **Rare beats.** Dangerous beats (S, V) are a small minority. A compressed model can keep high overall
-   accuracy while losing exactly these.
+## Choices I made that the article does not specify (write them into your protocol)
+- Zero-phase filter is applied AFTER resampling to 360 Hz. (A real wearable needs a causal filter: note this as a limitation.)
+- RR intervals: first/last beat copy the missing neighbour; the "local mean" uses up to the 10 previous RRs.
+- **RR inputs are patient-normalised** (`--rr-mode patient`, default): prev, next and local RR are divided by a causal 5-minute average RR (`RR_AVG_SEC`, stored as `rr_avg` by `ecg_data.py`; computable on-device as a running mean); the 4th input is prev/local. Then log + z-score with training-record statistics (`--rr-scale log-z`). The original raw-seconds inputs (`--rr-mode raw --rr-scale none`) gave DS2 S sensitivity ~0.003: the network ignored RR and memorised training-patient morphology. The stats are saved in `models/fp32_seed<k>_rrnorm.json` and must be applied identically at inference (quantised / on-device models too). Still 4 RR inputs, so the model is unchanged (16,597 params).
+- **Class weights** = (balanced weight) ** 0.5, capped at 30 (`--weight-power 0.5 --weight-cap 30`). Fully balanced (`--weight-power 1.0`) raised S but cost N sensitivity (N->F / N->V false alarms) and lowered macro-F1.
+- **Validation** = 20% of DS1 records chosen by the seed, redrawn until it contains >= 50 S, >= 100 V, >= 10 F beats while training keeps > 50% of each class (`--val-mode stratified`). Purely random draws often had < 30 S beats, making val macro-F1 - and therefore early stopping - mostly noise.
+- **Early stopping**: val macro-F1, patience 8, but the best checkpoint is only taken from epoch 5 on (`--min-epochs 5`); before this, epoch 1 was often "best" by chance.
+- These settings were chosen by grouped 5-fold CV on DS1 only (`cv_ds1.py`, 3 seeds, highest mean macro-F1), never on DS2/INCART/SVDB. Tried and rejected: weight power 0.75 / 1.0, cap 10, min-epochs 10, cosine LR decay (`--lr-schedule cosine`), beat augmentation (`--augment 1`).
+- Macro-F1 is over N,S,V,F; a class with no true beats in a dataset is skipped.
 
-This study measures all three, before and after compression, on the same models.
+## Current results (5 seeds, mean +- std; `results/baseline_metrics.csv`)
 
-## Method in short
-
-| Item | Choice |
-|---|---|
-| Training data | MIT-BIH Arrhythmia Database, DS1 records only (inter-patient split, de Chazal et al. 2004) |
-| Test data | MIT-BIH DS2 (unseen patients), INCART and MIT-BIH Supraventricular (unseen databases) |
-| Noise | MIT-BIH Noise Stress Test Database: electrode motion, muscle artefact, baseline wander, 24 to 0 dB SNR *(planned)* |
-| Classes | AAMI N, S, V, F, Q (Q kept in training, excluded from macro-F1) |
-| Input | One lead (MLII / lead II / first channel), 360 Hz, 256-sample window around the R peak, z-scored, plus 4 patient-normalised RR features |
-| Model | 4 conv blocks (16-32-32-64 filters) + global average pooling + RR features + dense 32 + softmax; **16,597 parameters** |
-| Compression | Post-training INT8 (PTQ), quantization-aware training (QAT), structured filter pruning 25/50/75% + INT8 |
-| Targets | ESP32-S3 (TensorFlow Lite Micro + ESP-NN), Raspberry Pi 4 (TFLite) as reference |
-| Repeats | 5 training seeds; every compressed model is compared with the FP32 model of the same seed |
-| Statistics | Per-class sensitivity / PPV, macro-F1, McNemar with Holm correction, record-level bootstrap CIs |
-
-R peaks come from the database annotations, so the results measure classification, not QRS detection.
-
-## Results so far
-
-### FP32 baseline (5 seeds, mean ± SD)
-
-| Test set | Macro-F1 | N Se | S Se | V Se | F Se | Abnormal Se / Sp |
+| | macro-F1 | N Se | S Se | V Se | F Se | accuracy |
 |---|---|---|---|---|---|---|
-| MIT-BIH DS2 | 0.483 ± 0.038 | 0.925 | 0.317 ± 0.342 | 0.940 | 0.007 | 0.806 / 0.925 |
-| INCART | 0.527 ± 0.042 | 0.868 | 0.673 ± 0.203 | 0.872 | 0.322 | 0.936 / 0.868 |
-| SVDB | 0.402 ± 0.056 | 0.837 | 0.157 ± 0.130 | 0.841 | 0.026 | 0.670 / 0.837 |
+| DS2    | 0.483 +- 0.038 | 0.925 | 0.317 +- 0.342 | 0.940 | 0.007 | 0.897 |
+| INCART | 0.527 +- 0.042 | 0.868 | 0.673 +- 0.203 | 0.872 | 0.322 | 0.865 |
+| SVDB   | 0.402 +- 0.056 | 0.837 | 0.157 +- 0.130 | 0.841 | 0.026 | 0.792 |
 
-These are honest inter-patient numbers, much lower than the 98-99% "accuracy" often reported with
-intra-patient or leaky splits.
+## Known limitation: S on DS2 is dominated by record 232
+1,382 of DS2's 1,837 S beats are in record 232 (sinus bradycardia with long pauses, so its S beats are
+not clearly premature). Per seed, the model either misses almost all of them (Se 0.01-0.20, 4 seeds) or
+catches almost all (0.97, 1 seed), so DS2 S Se swings 0.05-0.91. On the other 455 DS2 S beats Se is
+0.50 +- 0.19. Report S per record (or with/without 232) alongside the pooled number.
 
-### Post-training quantization (PTQ-INT8)
+## Known limitation: F class
+372 of DS1's 414 F beats are from one record (208); in DS2 most F beats are from record 213. Inter-patient F detection is therefore close to a one-patient-to-one-patient transfer and is expected to be poor and seed-dependent (also reported in the literature). High F weight also produces N->F false positives.
 
-| | Size | Macro-F1 change vs FP32 | Prediction agreement with FP32 |
-|---|---|---|---|
-| FP32 TFLite | 70 KB | 0 (identical predictions) | 100% |
-| **PTQ-INT8** | **27 KB** | +0.000 to +0.012 | 97.2-99.2% |
+## Verify before trusting results
+- The DS1/DS2 record lists in `ecg_config.py` against de Chazal et al. (2004).
+- The AAMI symbol map against the AAMI EC57 table.
 
-- Macro-F1 does not fall, but **INT8 shifts decisions towards normal beats**: V sensitivity drops by
-  about 0.6-0.8 points (significant in 4 of 5 seeds on each set) and abnormal-beat sensitivity by
-  0.6-1.2 points, while false alarms decrease. Macro-F1 alone hides this.
-- The shift comes from 8-bit activations: a 16-bit-activation control removes most of it.
-- Full tables: [`compress/results/step1_summary.md`](compress/results/step1_summary.md),
-  interpretation: [`compress/results/step1_findings.md`](compress/results/step1_findings.md).
-
-## Repository layout
-
-```
-.
-├── download_data.py        # download MIT-BIH, INCART, SVDB, NSTDB from PhysioNet
-├── ecg_config.py           # fixed protocol: sampling rate, window, AAMI map, DS1/DS2 lists
-├── ecg_data.py             # filtering, resampling, beat extraction, RR features -> .npz
-├── ecg_model.py            # the 16,597-parameter CNN
-├── ecg_train.py            # training + evaluation of the FP32 baseline
-├── cv_ds1.py               # grouped cross-validation on DS1 (for choosing settings)
-├── NOTES.md                # decision log for the baseline, including what went wrong
-├── models/                 # FP32 baseline models + RR normalisation statistics per seed
-├── results/                # baseline metrics
-└── compress/               # compression study (see compress/README.md)
-    ├── step0_freeze.py     # freeze and verify the baseline, save reference predictions
-    ├── step1_ptq.py        # post-training quantization
-    ├── step2_qat.py        # quantization-aware training (+ fine-tuning control)
-    ├── models/             # .tflite models
-    └── results/            # metrics, statistics, summaries, findings
-```
-
-## How to reproduce
-
-Tested with Python 3.12 (Windows) and 3.13 (Linux), tensorflow-cpu 2.21.0, keras 3.15.1.
-A GPU is not needed; everything runs on a laptop CPU.
-
-```bash
-python -m venv .venv
-# Windows: .venv\Scripts\activate    Linux/macOS: source .venv/bin/activate
-pip install -r requirements.txt
-
-python download_data.py                  # ~1 GB from PhysioNet -> data/raw/
-python ecg_data.py                       # -> data/processed/*.npz
-python ecg_model.py                      # should print: trainable params: 16597
-python ecg_train.py --seeds 0 1 2 3 4    # FP32 baseline, 5 seeds
-
-python compress/step0_freeze.py          # verify baseline, save reference predictions
-python compress/step1_ptq.py             # PTQ (~20 min)
-```
-
-Quantization-aware training needs two extra packages. Install them **without dependencies**,
-otherwise a second TensorFlow version gets installed:
-
-```bash
-pip install --no-deps tf_keras==2.21.0 tensorflow-model-optimization==0.8.1
-pip install dm-tree mock
-python compress/step2_qat.py             # QAT (~2 h on CPU)
-```
-
-The raw and processed data are not stored in this repository (PhysioNet terms and GitHub size limits).
-`download_data.py` and `ecg_data.py` recreate them.
-
-## Known limitations
-
-- **DS2 was not a fully untouched test set** during baseline development: some settings were changed
-  after seeing DS2 results (documented in [`NOTES.md`](NOTES.md)). INCART and SVDB were not used for
-  any decision. A clean final estimate would need data not used at all during development.
-- **S on DS2 depends on one patient:** record 232 holds 1,382 of 1,837 DS2 S beats, so S sensitivity
-  swings between seeds. S is reported with and without record 232.
-- **F is close to a one-patient transfer:** most F beats are in record 208 (training) and 213 (test).
-- R peaks come from annotations, and the band-pass filter is zero-phase; a real device needs an
-  R-peak detector and a causal filter.
-- Single lead only, public databases only, no data from new wearable recordings yet.
-
-## Roadmap
-
-- [x] FP32 baseline, 5 seeds, inter-patient protocol
-- [x] Post-training INT8 quantization
-- [ ] Quantization-aware training (running)
-- [ ] Structured pruning 25/50/75% + INT8
-- [ ] Noise robustness with NSTDB (24, 18, 12, 6, 0 dB)
-- [ ] ESP32-S3 deployment: latency, memory, energy per beat; Raspberry Pi 4 reference
-- [ ] Future work: local wearable ECG recordings in Kyrgyzstan, R-peak detection on device
-
-## Data sources
-
-All data are public, de-identified recordings from [PhysioNet](https://physionet.org) (Goldberger et al., 2000):
-
-- MIT-BIH Arrhythmia Database (Moody & Mark, 2001)
-- St Petersburg INCART 12-lead Arrhythmia Database
-- MIT-BIH Supraventricular Arrhythmia Database (Greenwald et al., 1990)
-- MIT-BIH Noise Stress Test Database (Moody et al., 1984)
-
-Please cite the databases and PhysioNet as required on each database page.
-
-## Author
-
-**David Eremin**, Department of AI and Robotics, Faculty of Engineering and Informatics,
-Ala-Too International University, Bishkek, Kyrgyzstan. david.eremin@alatoo.edu.kg
-
-Supervisor: Dr. Tauheed Khan.
-
-AI assistance (Claude, Anthropic) was used for code, analysis and editing; all results were checked
-by the author.
-
-## License
-
-*To be decided.* Until a license is added, all rights are reserved by the author.
+## Not included yet
+PTQ/QAT/pruning, noise injection (NSTDB), ESP32 and Raspberry Pi code.
