@@ -9,7 +9,8 @@ before deploying it on an **ESP32-S3**.
 > **Status (December 2026):** FP32 baseline (5 seeds), post-training quantization and
 > quantization-aware training done. Structured pruning, noise tests and on-device
 > measurements are next. Numbers below will change as the study progresses.
-> link to Google drive with files that were too big: [Drive Folder](https://drive.google.com/drive/folders/1Cp89JEdZYOsLY5iCa6WyP5yf98DeCIz7?usp=drive_link)
+
+##link to Google drive with files that were too big: [Drive Folder](https://drive.google.com/drive/folders/1Cp89JEdZYOsLY5iCa6WyP5yf98DeCIz7?usp=drive_link)
 ---
 
 ## Why this study
